@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Predictive Maintenance</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8;
+    --ok: #22c55e; --warning: #f59e0b; --critical: #ef4444; --accent: #38bdf8;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; border-bottom: 1px solid var(--border); }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 14px; margin: 0 0 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .muted { color: var(--muted); font-size: 13px; }
+  main { display: grid; grid-template-columns: 300px 1fr; gap: 16px; padding: 16px 24px; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
+  .fleet { display: grid; gap: 8px; align-content: start; }
+  .tile { display: block; width: 100%; text-align: left; background: var(--bg); color: inherit; border: 1px solid var(--border); border-left: 4px solid var(--ok); border-radius: 6px; padding: 10px 12px; cursor: pointer; font: inherit; }
+  .tile.warning { border-left-color: var(--warning); }
+  .tile.critical { border-left-color: var(--critical); }
+  .tile.selected { outline: 2px solid var(--accent); }
+  .tile .row { display: flex; justify-content: space-between; font-weight: 600; }
+  .bar { height: 6px; background: var(--border); border-radius: 3px; margin-top: 8px; overflow: hidden; }
+  .bar span { display: block; height: 100%; background: var(--ok); }
+  .tile.warning .bar span { background: var(--warning); }
+  .tile.critical .bar span { background: var(--critical); }
+  .content { display: grid; gap: 16px; }
+  .sensors { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; }
+  .sensor { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 12px; }
+  .sensor .value { font-size: 22px; font-weight: 600; margin-top: 4px; }
+  .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .chart-box { height: 240px; position: relative; }
+  select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 4px 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; }
+  .badge { color: var(--critical); font-weight: 600; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } .charts { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Predictive Maintenance</h1>
+  <div class="muted" id="status">Connecting...</div>
+</header>
+
+<main>
+  <section class="panel">
+    <h2>Fleet</h2>
+    <div class="fleet" id="fleet"><span class="muted">Waiting for pipeline data...</span></div>
+  </section>
+
+  <section class="content">
+    <div class="panel">
+      <h2 id="machine-title">Live sensors</h2>
+      <div class="sensors" id="sensors"></div>
+    </div>
+
+    <div class="charts">
+      <div class="panel">
+        <h2>Failure probability (24h)</h2>
+        <div class="chart-box"><canvas id="probability-chart"></canvas></div>
+      </div>
+      <div class="panel">
+        <h2>Sensor trend <select id="sensor-select"></select></h2>
+        <div class="chart-box"><canvas id="sensor-chart"></canvas></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Recent alerts</h2>
+      <table>
+        <thead><tr><th>Time (UTC)</th><th>Machine</th><th>Probability</th><th>Sent via</th></tr></thead>
+        <tbody id="alerts"><tr><td colspan="4" class="muted">No alerts yet</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+const REFRESH_MS = 2000;
+const LABELS = {
+  temperature: ["Temperature", "°C"],
+  vibration: ["Vibration", "mm/s"],
+  pressure: ["Pressure", "psi"],
+  rpm: ["Speed", "rpm"],
+  current: ["Current", "A"],
+};
+
+let threshold = 0.7;
+let selected = null;
+let sensorKey = "temperature";
+
+const $ = (id) => document.getElementById(id);
+
+function lineChart(canvasId, color) {
+  return new Chart($(canvasId), {
+    type: "line",
+    data: { labels: [], datasets: [{ data: [], borderColor: color, pointRadius: 0, tension: 0.3 }] },
+    options: {
+      maintainAspectRatio: false,
+      plugins: { legend: { display: false } },
+      scales: { x: { ticks: { color: "#94a3b8", maxTicksLimit: 6 } }, y: { ticks: { color: "#94a3b8" } } },
+    },
+  });
+}
+
+const probabilityChart = lineChart("probability-chart", "#38bdf8");
+probabilityChart.options.scales.y.min = 0;
+probabilityChart.options.scales.y.max = 1;
+probabilityChart.data.datasets.push({
+  data: [], borderColor: "#ef4444", borderDash: [6, 4], pointRadius: 0, borderWidth: 1,
+});
+const sensorChart = lineChart("sensor-chart", "#22c55e");
+
+async function getJson(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url} returned ${response.status}`);
+  return response.json();
+}
+
+function statusOf(probability) {
+  if (probability >= threshold) return "critical";
+  if (probability >= threshold * 0.6) return "warning";
+  return "ok";
+}
+
+function renderFleet(fleet) {
+  if (!fleet.length) return;
+  if (!selected) selected = fleet[0].machine_id;
+
+  $("fleet").innerHTML = fleet.map((m) => `
+    <button class="tile ${statusOf(m.probability)} ${m.machine_id === selected ? "selected" : ""}"
+            data-id="${m.machine_id}">
+      <div class="row"><span>${m.machine_id}</span><span>${(m.probability * 100).toFixed(0)}%</span></div>
+      <div class="bar"><span style="width:${m.probability * 100}%"></span></div>
+    </button>`).join("");
+
+  document.querySelectorAll(".tile").forEach((tile) => {
+    tile.onclick = () => { selected = tile.dataset.id; refresh(); };
+  });
+}
+
+function renderSensors(latest) {
+  $("machine-title").textContent = `${latest.machine_id} - live sensors`;
+  $("sensors").innerHTML = Object.entries(LABELS).map(([key, [name, unit]]) => {
+    const value = latest[key];
+    const text = value === null ? "n/a" : `${value.toFixed(1)} <span class="muted">${unit}</span>`;
+    return `<div class="sensor"><div class="muted">${name}</div><div class="value">${text}</div></div>`;
+  }).join("");
+}
+
+function renderCharts(history) {
+  const labels = history.map((r) => r.ts.slice(11, 19));
+
+  probabilityChart.data.labels = labels;
+  probabilityChart.data.datasets[0].data = history.map((r) => r.probability);
+  probabilityChart.data.datasets[1].data = history.map(() => threshold);
+  probabilityChart.update("none");
+
+  sensorChart.data.labels = labels;
+  sensorChart.data.datasets[0].data = history.map((r) => r[sensorKey]);
+  sensorChart.options.spanGaps = true;
+  sensorChart.update("none");
+}
+
+function renderAlerts(alerts) {
+  if (!alerts.length) return;
+  $("alerts").innerHTML = alerts.map((a) => `
+    <tr>
+      <td>${a.ts.slice(11, 19)}</td>
+      <td>${a.machine_id}</td>
+      <td class="badge">${(a.probability * 100).toFixed(0)}%</td>
+      <td>${a.channels.split(",").join(", ")}</td>
+    </tr>`).join("");
+}
+
+async function refresh() {
+  try {
+    const fleet = await getJson("/api/fleet");
+    renderFleet(fleet);
+    if (selected) {
+      const history = await getJson(`/api/machines/${selected}/history?limit=60`);
+      renderSensors(history[history.length - 1]);
+      renderCharts(history);
+    }
+    renderAlerts(await getJson("/api/alerts?limit=15"));
+    $("status").textContent = `Live - updated ${new Date().toLocaleTimeString()}`;
+  } catch (error) {
+    $("status").textContent = "Disconnected - retrying...";
+  }
+}
+
+async function start() {
+  const config = await getJson("/api/config");
+  threshold = config.threshold;
+  $("sensor-select").innerHTML = config.sensors
+    .map((key) => `<option value="${key}">${LABELS[key][0]}</option>`).join("");
+  $("sensor-select").onchange = (event) => { sensorKey = event.target.value; refresh(); };
+  refresh();
+  setInterval(refresh, REFRESH_MS);
+}
+
+start();
+</script>
+</body>
+</html>

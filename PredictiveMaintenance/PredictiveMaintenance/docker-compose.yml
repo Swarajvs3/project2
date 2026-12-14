@@ -1,0 +1,45 @@
+services:
+  api:
+    build: .
+    image: predictive-maintenance:latest
+    ports:
+      - "8000:8000"
+    environment:
+      DB_PATH: /data/maintenance.db
+      ALERT_THRESHOLD: ${ALERT_THRESHOLD:-0.7}
+    volumes:
+      - maintenance-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  pipeline:
+    image: predictive-maintenance:latest
+    command: ["python", "-m", "maintenance.pipeline"]
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      DB_PATH: /data/maintenance.db
+      API_URL: http://api:8000
+      NUM_MACHINES: ${NUM_MACHINES:-8}
+      TICK_SECONDS: ${TICK_SECONDS:-2}
+      DROPOUT_RATE: ${DROPOUT_RATE:-0.03}
+      ALERT_THRESHOLD: ${ALERT_THRESHOLD:-0.7}
+      ALERT_COOLDOWN_TICKS: ${ALERT_COOLDOWN_TICKS:-30}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-alerts@maintenance.local}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+    volumes:
+      - maintenance-data:/data
+    restart: unless-stopped
+
+volumes:
+  maintenance-data:
